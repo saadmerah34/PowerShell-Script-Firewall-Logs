@@ -13,9 +13,9 @@
 #   2. Search-FWLog       : Filtre les journaux du pare-feu selon plusieurs critères.
 #   3. Get-FWSummary      : Produit un résumé statistique du journal du pare-feu.
 #   4. Get-FWTopSourceIP  : Affiche les adresses IP sources les plus actives.
-#   5. Get-FQDNMap        : Construit la correspondance IP -> FQDN à partir du journal Pi-hole.
-#   6. Get-FQDN           : Retourne le ou les FQDN associés à une adresse IP donnée.
-#   7. Export-FWReport    : Exporte les résultats filtrés dans un fichier CSV.
+#   5. Get-FQDNMap        : Construit la correspondance IPv4 -> FQDN à partir du journal Pi-hole.
+#   6. Get-FQDN           : Retourne le ou les FQDN associés à une adresse IPv4 donnée.
+#   7. Export-FWReport    : Exporte un rapport résumé (statistiques et Top 20) dans un fichier CSV.
 #
 # UTILISATION RAPIDE
 #   Import-Module .\Firewalltools.psd1
@@ -131,7 +131,7 @@ function Import-FWLog  {
 
                 $line = $_
 
-
+                # Requete DNS. Exemple : query[A] google.com from 192.168.1.10
                 if ($line -match 'query\[(.*?)\]\s+(\S+)\s+from\s+(\d+\.\d+\.\d+\.\d+)') {
                     [PSCustomObject]@{
                         LogType  = "PiHole"
@@ -143,7 +143,7 @@ function Import-FWLog  {
                         RawLine  = $line
                     }
                 }
-               
+                # Reponse DNS. Exemple : reply google.com is 142.250.65.78
                 elseif ($line -match 'reply\s+(\S+)\s+is\s+(\S+)') {
                     [PSCustomObject]@{
                         LogType  = "PiHole"
@@ -155,7 +155,7 @@ function Import-FWLog  {
                         RawLine  = $line
                     }
                 }
-                
+                # Nom d'hote local. Exemple : 192.168.1.10 is pc-saad
                 elseif ($line -match '(\d+\.\d+\.\d+\.\d+)\s+is\s+(\S+)') {
                     [PSCustomObject]@{
                         LogType  = "PiHole"
@@ -254,7 +254,7 @@ function Search-FWLog {
         [string]$RuleName
     )
 
-        try {
+    try {
         # Importe les logs avec la premiere fonction.
         $logs = Import-FWLog -Path $Path
 
@@ -461,15 +461,15 @@ function Get-FWTopSourceIP {
 function Get-FQDNMap {
     <#
     .SYNOPSIS
-        Construit la correspondance entre les adresses IP et les noms de domaine (FQDN)
+        Construit la correspondance entre les adresses IPv4 et les noms de domaine (FQDN)
         à partir d'un journal Pi-hole.
 
     .DESCRIPTION
         La fonction importe le journal Pi-hole avec Import-FWLog et garde seulement
         les réponses DNS (Event = Reply) qui contiennent un domaine. Pour chaque
-        réponse dont la valeur est une adresse IP valide (IPv4 ou IPv6), elle
-        retourne un objet DestinationIP / FQDN. Les réponses qui ne sont pas des
-        adresses IP (ex. <CNAME>, NXDOMAIN) sont ignorées.
+        réponse dont la valeur est une adresse IPv4 valide (a.b.c.d, octets de 0 à 255),
+        elle retourne un objet DestinationIP / FQDN. Les adresses IPv6 et les réponses
+        qui ne sont pas des adresses IP (ex. <CNAME>, NXDOMAIN) sont ignorées.
 
     .PARAMETER Path
         Chemin du journal Pi-hole (obligatoire).
@@ -506,12 +506,15 @@ function Get-FQDNMap {
             $_.Domain
         }
 
-    # Garde seulement les reponses qui sont de vraies adresses IP.
+    # Expression reguliere d'une adresse IPv4 valide : a.b.c.d avec chaque octet entre 0 et 255.
+    $ipv4Pattern = '^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$'
+
+    # Garde seulement les reponses qui sont des adresses IPv4.
+    # Les adresses IPv6 (ex. 2607:f8b0::200e) et les autres reponses (<CNAME>, NXDOMAIN) sont ignorees.
     foreach ($reply in $replies) {
-        $ip = $null
-        if ([System.Net.IPAddress]::TryParse($reply.Answer, [ref]$ip)) {
+        if ($reply.Answer -match $ipv4Pattern) {
             [PSCustomObject]@{
-                DestinationIP = $ip.ToString()
+                DestinationIP = $reply.Answer
                 FQDN          = $reply.Domain
             }
         }
@@ -525,7 +528,7 @@ function Get-FQDNMap {
 function Get-FQDN {
     <#
     .SYNOPSIS
-        Retourne le ou les noms de domaine (FQDN) associés à une adresse IP.
+        Retourne le ou les noms de domaine (FQDN) associés à une adresse IPv4.
 
     .DESCRIPTION
         La fonction utilise Get-FQDNMap pour lire le journal Pi-hole, garde
@@ -537,8 +540,8 @@ function Get-FQDN {
         Chemin du journal Pi-hole (obligatoire).
 
     .PARAMETER IPAddress
-        Adresse IP (IPv4 ou IPv6) à rechercher (obligatoire). Une adresse invalide
-        est refusée automatiquement.
+        Adresse IPv4 à rechercher (obligatoire), au format a.b.c.d. Une adresse IPv6
+        ou une adresse invalide (ex. 256.1.1.1) est refusée avec un message d'erreur.
 
     .EXAMPLE
         Get-FQDN -Path .\pihole.log -IPAddress 142.250.65.78
@@ -557,68 +560,75 @@ function Get-FQDN {
         [Parameter(Mandatory = $true)]
         [string]$Path,
 
+        # Accepte seulement une adresse IPv4 valide (format a.b.c.d, octets de 0 a 255).
         [Parameter(Mandatory = $true)]
-        [System.Net.IPAddress]$IPAddress
+        [ValidateScript({
+            if ($_ -match '^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$') {
+                $true
+            }
+            else {
+                throw "Adresse IPv4 invalide : $_ (format attendu : a.b.c.d, ex. 142.250.65.78)"
+            }
+        })]
+        [string]$IPAddress
     )
 
     # Cherche l'IP dans la correspondance et retourne les FQDN sans doublons.
     Get-FQDNMap -Path $Path |
-        Where-Object DestinationIP -eq $IPAddress.ToString() |
+        Where-Object DestinationIP -eq $IPAddress |
         Select-Object -ExpandProperty FQDN |
         Sort-Object -Unique
 }
 
 
 # ------------------------------------------
-# FONCTION 7 : Exporter les resultats filtres dans un fichier CSV
+# FONCTION 7 : Exporter un rapport resume (Top 20) dans un fichier CSV
 # ------------------------------------------
 function Export-FWReport {
     <#
     .SYNOPSIS
-        Exporte les entrées filtrées du journal du pare-feu dans un fichier CSV.
+        Crée un rapport résumé (statistiques et classements Top 20) d'un journal
+        Firewall ou Pi-hole et l'exporte dans un fichier CSV.
 
     .DESCRIPTION
-        La fonction accepte les mêmes filtres que Search-FWLog, plus le paramètre
-        OutputPath. Elle transmet les filtres à Search-FWLog, puis exporte le
-        résultat en CSV (UTF-8). Si aucune entrée ne correspond, un avertissement
-        est affiché et aucun fichier n'est créé. Un fichier existant n'est jamais
-        écrasé (-NoClobber). À la fin, la fonction affiche le fichier créé.
+        La fonction importe le journal avec Import-FWLog, détecte son type, puis
+        calcule les statistiques principales. Le rapport est écrit dans un seul
+        fichier CSV avec les colonnes :
+            Section, Rang, Element, Nombre, Pourcentage
+        Chaque ligne est un élément d'une section (ex. une IP du Top IP sources),
+        ce qui permet de filtrer et trier facilement le rapport dans Excel.
+
+        Sections pour un journal Firewall :
+          Résumé, Actions, Protocoles, Top IP sources, Top IP destinations,
+          Top ports destination, Top utilisateurs, Top règles, Top applications.
+
+        Sections pour un journal Pi-hole :
+          Résumé, Types d'événements, Types de requêtes, Top domaines demandés,
+          Top clients, Top domaines bloqués (si présents).
+
+        Chaque classement contient au plus 20 éléments. Un fichier CSV existant
+        n'est jamais écrasé.
 
     .PARAMETER Path
-        Chemin du journal du pare-feu (obligatoire).
+        Chemin du journal Firewall ou Pi-hole à analyser (obligatoire).
 
     .PARAMETER OutputPath
         Chemin du fichier CSV à créer (obligatoire).
 
-    .PARAMETER SourceIP
-        Adresse IP source recherchée.
+    .EXAMPLE
+        Export-FWReport -Path $logFirewall -OutputPath .\rapport_firewall.csv
 
-    .PARAMETER DestinationIP
-        Adresse IP de destination recherchée.
-
-    .PARAMETER DestinationPort
-        Port de destination recherché.
-
-    .PARAMETER User
-        Nom d'utilisateur (ou une partie du nom).
-
-    .PARAMETER RuleName
-        Nom de la règle du pare-feu (ou une partie du nom).
+        Crée le rapport résumé du journal du pare-feu.
 
     .EXAMPLE
-        Export-FWReport -Path .\firewall.log -OutputPath .\rapport.csv
+        Export-FWReport -Path $logPihole1 -OutputPath .\rapport_pihole.csv
 
-        Exporte toutes les entrées du pare-feu dans rapport.csv.
-
-    .EXAMPLE
-        Export-FWReport -Path .\firewall.log -OutputPath .\https.csv -DestinationPort 443
-
-        Exporte seulement les connexions vers le port 443 dans https.csv.
+        Crée le rapport résumé du journal Pi-hole (domaines, clients, types de requêtes).
 
     .EXAMPLE
-        Export-FWReport -Path .\firewall.log -OutputPath .\saad.csv -User saad -RuleName Internet
+        Import-Csv .\rapport_firewall.csv | Where-Object Section -eq 'Top IP sources' | Format-Table
 
-        Exporte les entrées de l'utilisateur « saad » qui correspondent à une règle contenant « Internet ».
+        Relit le rapport et affiche seulement la section Top IP sources.
     #>
     [CmdletBinding()]
     param(
@@ -626,34 +636,135 @@ function Export-FWReport {
         [string]$Path,
 
         [Parameter(Mandatory = $true)]
-        [string]$OutputPath,
-
-        [string]$SourceIP,
-        [string]$DestinationIP,
-        [int]$DestinationPort,
-        [string]$User,
-        [string]$RuleName
+        [string]$OutputPath
     )
 
-    # OutputPath sert uniquement à l'export.
-    # Les autres parametres fournis sont copies dans $filters pour Search-FWLog.
-    $filters = @{}
-    foreach ($parameter in $PSBoundParameters.Keys) {
-        if ($parameter -ne 'OutputPath') {
-            $filters[$parameter] = $PSBoundParameters[$parameter]
+    try {
+        # Nombre d'elements garde dans chaque classement.
+        $Top = 20
+
+        # Refuse d'ecraser un fichier existant.
+        if (Test-Path -LiteralPath $OutputPath) {
+            throw "Le fichier existe déjà : $OutputPath (supprimez-le ou choisissez un autre nom)."
         }
+
+        # Importe le journal et detecte son type (Firewall ou PiHole).
+        $logs = @(Import-FWLog -Path $Path -ErrorAction Stop)
+        if ($logs.Count -eq 0) {
+            throw "Aucune entrée trouvée dans : $Path"
+        }
+        $logType = $logs[0].LogType
+
+        # Liste qui contient toutes les lignes du rapport.
+        $rows = [System.Collections.Generic.List[object]]::new()
+
+        # Ajoute une ligne simple a la section Resume.
+        function Add-SummaryRow($Element, $Value) {
+            $rows.Add([PSCustomObject]@{
+                Section     = 'Résumé'
+                Rang        = ''
+                Element     = $Element
+                Nombre      = $Value
+                Pourcentage = ''
+            })
+        }
+
+        # Regroupe les entrees par propriete, trie du plus grand au plus petit
+        # et ajoute les $Limit premiers elements a la section (0 = tous).
+        # $Total sert a calculer le pourcentage.
+        function Add-TopSection($Section, $Items, $Property, $Total, $Limit) {
+            $groups = $Items |
+                Where-Object { $_.$Property } |
+                Group-Object -Property $Property -NoElement |
+                Sort-Object -Property Count -Descending
+            if ($Limit) { $groups = $groups | Select-Object -First $Limit }
+
+            $rank = 0
+            foreach ($group in $groups) {
+                $rank++
+                $rows.Add([PSCustomObject]@{
+                    Section     = $Section
+                    Rang        = $rank
+                    Element     = $group.Name
+                    Nombre      = $group.Count
+                    Pourcentage = [math]::Round($group.Count * 100 / $Total, 2)
+                })
+            }
+        }
+
+        # ---- Rapport d'un journal du pare-feu ----
+        if ($logType -eq 'Firewall') {
+
+            $total = $logs.Count
+            $times = $logs | Where-Object { $_.Time } | Sort-Object Time
+
+            # Statistiques generales.
+            Add-SummaryRow 'Type de journal'           'Firewall'
+            Add-SummaryRow 'Fichier'                   (Resolve-Path -LiteralPath $Path).Path
+            Add-SummaryRow 'Événements totaux'         $total
+            Add-SummaryRow 'Premier événement'         $times[0].Time
+            Add-SummaryRow 'Dernier événement'         $times[-1].Time
+            Add-SummaryRow 'IP sources uniques'        @($logs.SourceIP      | Where-Object { $_ } | Sort-Object -Unique).Count
+            Add-SummaryRow 'IP destinations uniques'   @($logs.DestinationIP | Where-Object { $_ } | Sort-Object -Unique).Count
+            Add-SummaryRow 'Utilisateurs uniques'      @($logs.User          | Where-Object { $_ } | Sort-Object -Unique).Count
+
+            # Classements (Actions et Protocoles : tous les elements).
+            Add-TopSection 'Actions'               $logs 'Action'          $total 0
+            Add-TopSection 'Protocoles'            $logs 'Protocol'        $total 0
+            Add-TopSection 'Top IP sources'        $logs 'SourceIP'        $total $Top
+            Add-TopSection 'Top IP destinations'   $logs 'DestinationIP'   $total $Top
+            Add-TopSection 'Top ports destination' $logs 'DestinationPort' $total $Top
+            Add-TopSection 'Top utilisateurs'      $logs 'User'            $total $Top
+            Add-TopSection 'Top règles'            $logs 'RuleName'        $total $Top
+            Add-TopSection 'Top applications'      $logs 'Application'     $total $Top
+        }
+
+        # ---- Rapport d'un journal Pi-hole ----
+        elseif ($logType -eq 'PiHole') {
+
+            $total   = $logs.Count
+            $queries = @($logs | Where-Object { $_.Event -eq 'Query' })
+            $replies = @($logs | Where-Object { $_.Event -eq 'Reply' })
+
+            # Domaines bloques : lignes "gravity blocked", "regex blacklisted", etc.
+            $blocked = @($logs | ForEach-Object {
+                if ($_.RawLine -match '(?:gravity blocked|blacklisted|denied)\s+(\S+)\s+is') {
+                    [PSCustomObject]@{ Domain = $matches[1] }
+                }
+            })
+
+            # Statistiques generales.
+            Add-SummaryRow 'Type de journal'      'Pi-hole'
+            Add-SummaryRow 'Fichier'              (Resolve-Path -LiteralPath $Path).Path
+            Add-SummaryRow 'Lignes totales'       $total
+            Add-SummaryRow 'Requêtes DNS'         $queries.Count
+            Add-SummaryRow 'Réponses DNS'         $replies.Count
+            Add-SummaryRow 'Requêtes bloquées'    $blocked.Count
+            Add-SummaryRow 'Clients uniques'      @($queries.ClientIP | Where-Object { $_ } | Sort-Object -Unique).Count
+            Add-SummaryRow 'Domaines uniques'     @($queries.Domain   | Where-Object { $_ } | Sort-Object -Unique).Count
+
+            # Classements (pourcentages calcules sur le nombre de requetes).
+            Add-TopSection "Types d'événements"      $logs    'Event'    $total 0
+            if ($queries.Count -gt 0) {
+                Add-TopSection 'Types de requêtes'     $queries 'Query'    $queries.Count 0
+                Add-TopSection 'Top domaines demandés' $queries 'Domain'   $queries.Count $Top
+                Add-TopSection 'Top clients'           $queries 'ClientIP' $queries.Count $Top
+            }
+            if ($blocked.Count -gt 0) {
+                Add-TopSection 'Top domaines bloqués'  $blocked 'Domain'   $blocked.Count $Top
+            }
+        }
+
+        # Exporte le rapport en CSV (UTF-8 avec BOM pour que les accents s'affichent dans Excel).
+        # PowerShell 5.1 : 'UTF8' ajoute le BOM. PowerShell 7 : il faut 'utf8BOM'.
+        $encoding = 'UTF8'
+        if ($PSVersionTable.PSVersion.Major -ge 6) { $encoding = 'utf8BOM' }
+        $rows | Export-Csv -LiteralPath $OutputPath -NoTypeInformation -Encoding $encoding -ErrorAction Stop
+
+        # Affiche le fichier cree.
+        Get-Item -LiteralPath $OutputPath -ErrorAction Stop
     }
-
-    # Applique les filtres (splatting) avec Search-FWLog.
-    $logs = Search-FWLog @filters -ErrorAction Stop
-
-    # Aucun resultat : avertissement et aucun fichier cree.
-    if (-not $logs) {
-        Write-Warning "Aucune entrée ne correspond aux filtres. Aucun fichier CSV créé."
-        return
+    catch {
+        Write-Error "Export-FWReport failed: $_"
     }
-
-    # Exporte en CSV (sans ecraser un fichier existant) et affiche le fichier cree.
-    $logs | Export-Csv -LiteralPath $OutputPath -NoTypeInformation -Encoding UTF8 -NoClobber -ErrorAction Stop
-    Get-Item -LiteralPath $OutputPath -ErrorAction Stop
 }
