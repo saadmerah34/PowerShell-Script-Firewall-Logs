@@ -15,7 +15,7 @@
 #   4. Get-FWTopSourceIP  : Affiche les adresses IP sources les plus actives.
 #   5. Get-FQDNMap        : Construit la correspondance IPv4 -> FQDN à partir du journal Pi-hole.
 #   6. Get-FQDN           : Retourne le ou les FQDN associés à une adresse IPv4 donnée.
-#   7. Export-FWReport    : Exporte un rapport résumé (statistiques et Top 20) dans un fichier CSV.
+#   7. Export-FWReport    : Exporte le résumé du pare-feu (Get-FWSummary) dans un fichier CSV.
 #
 # UTILISATION RAPIDE
 #   Import-Module .\Firewalltools.psd1
@@ -582,53 +582,37 @@ function Get-FQDN {
 
 
 # ------------------------------------------
-# FONCTION 7 : Exporter un rapport resume (Top 20) dans un fichier CSV
+# FONCTION 7 : Exporter le resume du pare-feu (Get-FWSummary) dans un fichier CSV
 # ------------------------------------------
 function Export-FWReport {
     <#
     .SYNOPSIS
-        Crée un rapport résumé (statistiques et classements Top 20) d'un journal
-        Firewall ou Pi-hole et l'exporte dans un fichier CSV.
+        Exporte le résumé du journal du pare-feu (Get-FWSummary) dans un fichier CSV.
 
     .DESCRIPTION
-        La fonction importe le journal avec Import-FWLog, détecte son type, puis
-        calcule les statistiques principales. Le rapport est écrit dans un seul
-        fichier CSV avec les colonnes :
-            Section, Rang, Element, Nombre, Pourcentage
-        Chaque ligne est un élément d'une section (ex. une IP du Top IP sources),
-        ce qui permet de filtrer et trier facilement le rapport dans Excel.
-
-        Sections pour un journal Firewall :
-          Résumé, Actions, Protocoles, Top IP sources, Top IP destinations,
-          Top ports destination, Top utilisateurs, Top règles, Top applications.
-
-        Sections pour un journal Pi-hole :
-          Résumé, Types d'événements, Types de requêtes, Top domaines demandés,
-          Top clients, Top domaines bloqués (si présents).
-
-        Chaque classement contient au plus 20 éléments. Un fichier CSV existant
-        n'est jamais écrasé.
+        La fonction appelle Get-FWSummary pour calculer le résumé du journal du
+        pare-feu, puis exporte cet objet dans un fichier CSV (UTF-8).
+        Le fichier contient une ligne avec les colonnes : File, TotalEvents,
+        FirstEvent, LastEvent, UniqueSourceIPs, UniqueDestinationIPs, UniqueUsers,
+        Allowed, Denied, ByAction, ByProtocol et TopRules.
+        Un fichier existant n'est jamais écrasé. À la fin, la fonction affiche
+        le fichier créé.
 
     .PARAMETER Path
-        Chemin du journal Firewall ou Pi-hole à analyser (obligatoire).
+        Chemin du journal du pare-feu (obligatoire).
 
     .PARAMETER OutputPath
         Chemin du fichier CSV à créer (obligatoire).
 
     .EXAMPLE
-        Export-FWReport -Path $logFirewall -OutputPath .\rapport_firewall.csv
+        Export-FWReport -Path $logFirewall -OutputPath .\resume_firewall.csv
 
-        Crée le rapport résumé du journal du pare-feu.
-
-    .EXAMPLE
-        Export-FWReport -Path $logPihole1 -OutputPath .\rapport_pihole.csv
-
-        Crée le rapport résumé du journal Pi-hole (domaines, clients, types de requêtes).
+        Exporte le résumé du journal du pare-feu dans resume_firewall.csv.
 
     .EXAMPLE
-        Import-Csv .\rapport_firewall.csv | Where-Object Section -eq 'Top IP sources' | Format-Table
+        Import-Csv .\resume_firewall.csv | Format-List
 
-        Relit le rapport et affiche seulement la section Top IP sources.
+        Relit le fichier créé et affiche le résumé.
     #>
     [CmdletBinding()]
     param(
@@ -640,126 +624,19 @@ function Export-FWReport {
     )
 
     try {
-        # Nombre d'elements garde dans chaque classement.
-        $Top = 20
-
         # Refuse d'ecraser un fichier existant.
         if (Test-Path -LiteralPath $OutputPath) {
             throw "Le fichier existe déjà : $OutputPath (supprimez-le ou choisissez un autre nom)."
         }
 
-        # Importe le journal et detecte son type (Firewall ou PiHole).
-        $logs = @(Import-FWLog -Path $Path -ErrorAction Stop)
-        if ($logs.Count -eq 0) {
-            throw "Aucune entrée trouvée dans : $Path"
-        }
-        $logType = $logs[0].LogType
+        # Calcule le resume du journal avec Get-FWSummary.
+        $summary = Get-FWSummary -Path $Path -ErrorAction Stop
 
-        # Liste qui contient toutes les lignes du rapport.
-        $rows = [System.Collections.Generic.List[object]]::new()
-
-        # Ajoute une ligne simple a la section Resume.
-        function Add-SummaryRow($Element, $Value) {
-            $rows.Add([PSCustomObject]@{
-                Section     = 'Résumé'
-                Rang        = ''
-                Element     = $Element
-                Nombre      = $Value
-                Pourcentage = ''
-            })
-        }
-
-        # Regroupe les entrees par propriete, trie du plus grand au plus petit
-        # et ajoute les $Limit premiers elements a la section (0 = tous).
-        # $Total sert a calculer le pourcentage.
-        function Add-TopSection($Section, $Items, $Property, $Total, $Limit) {
-            $groups = $Items |
-                Where-Object { $_.$Property } |
-                Group-Object -Property $Property -NoElement |
-                Sort-Object -Property Count -Descending
-            if ($Limit) { $groups = $groups | Select-Object -First $Limit }
-
-            $rank = 0
-            foreach ($group in $groups) {
-                $rank++
-                $rows.Add([PSCustomObject]@{
-                    Section     = $Section
-                    Rang        = $rank
-                    Element     = $group.Name
-                    Nombre      = $group.Count
-                    Pourcentage = [math]::Round($group.Count * 100 / $Total, 2)
-                })
-            }
-        }
-
-        # ---- Rapport d'un journal du pare-feu ----
-        if ($logType -eq 'Firewall') {
-
-            $total = $logs.Count
-            $times = $logs | Where-Object { $_.Time } | Sort-Object Time
-
-            # Statistiques generales.
-            Add-SummaryRow 'Type de journal'           'Firewall'
-            Add-SummaryRow 'Fichier'                   (Resolve-Path -LiteralPath $Path).Path
-            Add-SummaryRow 'Événements totaux'         $total
-            Add-SummaryRow 'Premier événement'         $times[0].Time
-            Add-SummaryRow 'Dernier événement'         $times[-1].Time
-            Add-SummaryRow 'IP sources uniques'        @($logs.SourceIP      | Where-Object { $_ } | Sort-Object -Unique).Count
-            Add-SummaryRow 'IP destinations uniques'   @($logs.DestinationIP | Where-Object { $_ } | Sort-Object -Unique).Count
-            Add-SummaryRow 'Utilisateurs uniques'      @($logs.User          | Where-Object { $_ } | Sort-Object -Unique).Count
-
-            # Classements (Actions et Protocoles : tous les elements).
-            Add-TopSection 'Actions'               $logs 'Action'          $total 0
-            Add-TopSection 'Protocoles'            $logs 'Protocol'        $total 0
-            Add-TopSection 'Top IP sources'        $logs 'SourceIP'        $total $Top
-            Add-TopSection 'Top IP destinations'   $logs 'DestinationIP'   $total $Top
-            Add-TopSection 'Top ports destination' $logs 'DestinationPort' $total $Top
-            Add-TopSection 'Top utilisateurs'      $logs 'User'            $total $Top
-            Add-TopSection 'Top règles'            $logs 'RuleName'        $total $Top
-            Add-TopSection 'Top applications'      $logs 'Application'     $total $Top
-        }
-
-        # ---- Rapport d'un journal Pi-hole ----
-        elseif ($logType -eq 'PiHole') {
-
-            $total   = $logs.Count
-            $queries = @($logs | Where-Object { $_.Event -eq 'Query' })
-            $replies = @($logs | Where-Object { $_.Event -eq 'Reply' })
-
-            # Domaines bloques : lignes "gravity blocked", "regex blacklisted", etc.
-            $blocked = @($logs | ForEach-Object {
-                if ($_.RawLine -match '(?:gravity blocked|blacklisted|denied)\s+(\S+)\s+is') {
-                    [PSCustomObject]@{ Domain = $matches[1] }
-                }
-            })
-
-            # Statistiques generales.
-            Add-SummaryRow 'Type de journal'      'Pi-hole'
-            Add-SummaryRow 'Fichier'              (Resolve-Path -LiteralPath $Path).Path
-            Add-SummaryRow 'Lignes totales'       $total
-            Add-SummaryRow 'Requêtes DNS'         $queries.Count
-            Add-SummaryRow 'Réponses DNS'         $replies.Count
-            Add-SummaryRow 'Requêtes bloquées'    $blocked.Count
-            Add-SummaryRow 'Clients uniques'      @($queries.ClientIP | Where-Object { $_ } | Sort-Object -Unique).Count
-            Add-SummaryRow 'Domaines uniques'     @($queries.Domain   | Where-Object { $_ } | Sort-Object -Unique).Count
-
-            # Classements (pourcentages calcules sur le nombre de requetes).
-            Add-TopSection "Types d'événements"      $logs    'Event'    $total 0
-            if ($queries.Count -gt 0) {
-                Add-TopSection 'Types de requêtes'     $queries 'Query'    $queries.Count 0
-                Add-TopSection 'Top domaines demandés' $queries 'Domain'   $queries.Count $Top
-                Add-TopSection 'Top clients'           $queries 'ClientIP' $queries.Count $Top
-            }
-            if ($blocked.Count -gt 0) {
-                Add-TopSection 'Top domaines bloqués'  $blocked 'Domain'   $blocked.Count $Top
-            }
-        }
-
-        # Exporte le rapport en CSV (UTF-8 avec BOM pour que les accents s'affichent dans Excel).
+        # Exporte l'objet du resume en CSV (UTF-8 avec BOM pour les accents dans Excel).
         # PowerShell 5.1 : 'UTF8' ajoute le BOM. PowerShell 7 : il faut 'utf8BOM'.
         $encoding = 'UTF8'
         if ($PSVersionTable.PSVersion.Major -ge 6) { $encoding = 'utf8BOM' }
-        $rows | Export-Csv -LiteralPath $OutputPath -NoTypeInformation -Encoding $encoding -ErrorAction Stop
+        $summary | Export-Csv -LiteralPath $OutputPath -NoTypeInformation -Encoding $encoding -ErrorAction Stop
 
         # Affiche le fichier cree.
         Get-Item -LiteralPath $OutputPath -ErrorAction Stop
